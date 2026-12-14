@@ -2,7 +2,7 @@
 
 This document describes what `install.sh` and `src/resonite_frame.py` do on Steam Frame, based on the code. For usage, see [README](../README.md). The Japanese version is [how-it-works.ja.md](how-it-works.ja.md).
 
-- Target version: `VERSION = "0.3.2"` (`src/resonite_frame.py`)
+- Target version: `VERSION = "0.3.3"` (`src/resonite_frame.py`)
 - Target app: Steam App ID `2519830` (Resonite)
 
 ## Overview
@@ -121,7 +121,22 @@ Only `CMP_Compressonator` is built; GUI, Qt, KTX2, EXR, and other targets are di
 
 The build is followed by a small C++ program (`CMP_PROBE`) that compresses and decompresses BC1, BC3, and BC7 and checks the round-trip error. If the check fails, the build log is saved to `~/.local/share/resonite-steam-frame/cache/compressonator-build.log`.
 
-## 8. Video URL playback (yt-dlp + Deno)
+## 8. Audio driver (miniaudio)
+
+Resonite `2026.12.11.348` and later use SoundFlow's miniaudio backend to initialize audio devices. The game's `libminiaudio.so` bundles SoundFlow's `sf_*` shim with miniaudio 0.11.22, and has a bug where a PulseAudio callback dereferences NULL when asked about a device that no longer exists; upstream miniaudio has since added the NULL check.
+
+`stage_miniaudio()` reads the game's library and changes the `endOfList > 0` branch at the start of the `get_device_info` sink and source callbacks to `endOfList != 0`.
+
+- Target: `runtimes/linux-arm64/native/libminiaudio.so`
+- Change: two ARM64 conditional branches (B.GT to B.NE)
+- Verification: checks the exact bytes before and after, and only accepts the SoundFlow build containing `sf_allocate_context`
+- Verification: where PulseAudio is available, asks for a missing device name and checks that it does not crash (skipped otherwise)
+
+libpulse returns `eol = -1` with NULL information for a missing device, so the changed branch returns early and the device is treated as not found. SoundFlow's `sf_*` exports stay in place, so the ABI is unchanged.
+
+## 9. Video URL playback (yt-dlp + Deno)
+
+Resonite `2026.12.11.348` and later ship ARM64 yt-dlp and Deno in `RuntimeData/`. In that case the installer leaves them untouched and lets the game manage them. Only when they are absent does it install the following.
 
 `stage_video()` fetches:
 
@@ -138,7 +153,7 @@ Both are verified by SHA-256, checked as ARM64 ELF files, and run with `--versio
 
 This keeps yt-dlp's self-update from replacing the installer-managed ARM64 binary.
 
-## 9. Rewriting Steam settings
+## 10. Rewriting Steam settings
 
 The `Settings` class handles two Steam settings.
 
@@ -168,7 +183,7 @@ The installer edits these files directly:
 
 The account is determined from `LastOwner` (low 32 bits of the SteamID64), `--user-id`, and `loginusers.vdf`. If more than one candidate remains, it fails.
 
-## 10. Installation transactions and restoration
+## 11. Installation transactions and restoration
 
 The `Transaction` class manages the manifest (`~/.local/share/resonite-steam-frame/manifest.json`) and backups.
 
@@ -180,7 +195,7 @@ The `Transaction` class manages the manifest (`~/.local/share/resonite-steam-fra
 
 VDF entries record only the targeted keys, so restoration returns only those keys and preserves changes made by other apps or to other settings.
 
-If a game update replaces `LinuxBootstrap.sh`, a recognized unpatched script becomes the restore point for the current game version and the update continues.
+If a game update replaces `LinuxBootstrap.sh`, a recognized unpatched script becomes the restore point for the current game version and the update continues. If it is already correctly patched and only has local additions, those additions are kept and the manifest is updated. When the game ships its own ARM64 yt-dlp, the files in `RuntimeData/` become unmanaged.
 
 ## Files created and placed
 
@@ -191,6 +206,7 @@ If a game update replaces `LinuxBootstrap.sh`, a recognized unpatched script bec
 | `<game>/dotnet-runtime-arm64/tools/deno` | Deno (ARM64) |
 | `<game>/frame-libs-arm64/` | ICU, OpenSSL 3, PulseAudio, legacy provider, `openssl.cnf`, and dependencies |
 | `<game>/runtimes/linux-arm64/native/libmikktspace.so` | Mikktspace |
+| `<game>/runtimes/linux-arm64/native/libminiaudio.so` | Audio driver (crash fix for missing devices) |
 | `<game>/runtimes/linux-arm64/native/libCMP_Framework.so` | Compressonator |
 | `<game>/runtimes/linux-arm64/native/libCMP_Compressonator.so` | Compressonator |
 | `<game>/Renderite.Host.frame.runtimeconfig.json` | Normalized .NET config for Linux |
@@ -215,7 +231,7 @@ If a game update replaces `LinuxBootstrap.sh`, a recognized unpatched script bec
 - `runtime_configuration`: `Renderite.Host.frame.runtimeconfig.json` matches the current game config
 - `bootstrap_supported`: `LinuxBootstrap.sh` is patched as expected
 - `support_libraries`: ICU, OpenSSL, PulseAudio, legacy provider, and `openssl.cnf` are present
-- `mikktspace_arm64` / `compressonator_arm64`: native libraries are ARM64
+- `mikktspace_arm64` / `miniaudio_arm64` / `compressonator_arm64`: native libraries are ARM64
 - `video_launcher` / `video_tools_arm64`: the yt-dlp launcher and Deno / yt-dlp are ARM64
 - `changed_files`: files changed after installation
 

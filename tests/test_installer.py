@@ -125,6 +125,35 @@ class InstallerTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(rf.SetupError):
                 rf.unpack(archive, self.root/'extracted', strip=1)
 
+    def test_miniaudio_patch_changes_pulse_branch(self):
+        patched_prologue = rf.MINIAUDIO_PROLOGUE.replace(rf.MINIAUDIO_BRANCH, rf.MINIAUDIO_PATCHED_BRANCH)
+        data = b'ELF' + rf.MINIAUDIO_PROLOGUE * 2 + b'sf_allocate_context'
+        self.assertEqual(rf.miniaudio_state(data), 'unpatched')
+        patched = rf.patch_miniaudio(data)
+        self.assertEqual(rf.miniaudio_state(patched), 'patched')
+        self.assertEqual(patched.count(patched_prologue), 2)
+        self.assertEqual(rf.patch_miniaudio(patched), patched)
+        with self.assertRaises(rf.SetupError):
+            rf.patch_miniaudio(b'sf_allocate_context' + rf.MINIAUDIO_PROLOGUE)
+        with self.assertRaises(rf.SetupError):
+            rf.patch_miniaudio(rf.MINIAUDIO_PROLOGUE * 2)
+
+    def test_game_native_video_requires_arm64_launcher_and_backup(self):
+        game = self.root/'game'
+        launcher = game/'RuntimeData/yt-dlp_linux'
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b'launcher')
+        backup = game/'RuntimeData/yt-dlp_linux.backup'
+        backup.write_bytes(b'backup')
+        with patch.object(rf, 'elf_arm64', return_value=True), patch.object(rf.subprocess, 'run') as run:
+            self.assertTrue(rf.game_native_video(game))
+            self.assertEqual(run.call_count, 1)
+        with patch.object(rf, 'elf_arm64', return_value=False), patch.object(rf.subprocess, 'run') as run:
+            self.assertFalse(rf.game_native_video(game))
+            run.assert_not_called()
+        with patch.object(rf, 'elf_arm64', side_effect=lambda path: path == launcher), patch.object(rf.subprocess, 'run'):
+            self.assertFalse(rf.game_native_video(game))
+
     def test_keeps_existing_game_arguments_and_refuses_custom_wrapper(self):
         for helper in (Path('/home/test/.local/bin/frame-resonite-launch'), Path("/tmp/test user's bin/frame-resonite-launch")):
             wanted = rf.launch_options('-Screen -Verbose', helper)
@@ -248,11 +277,16 @@ class InstallerTests(unittest.TestCase):
         required = ['dotnet-runtime-arm64/dotnet', f'dotnet-runtime-arm64/shared/Microsoft.NETCore.App/{FIXTURE_RUNTIME}/libcoreclr.so',
             'runtimes/linux-arm64/native/libmikktspace.so', 'dotnet-runtime-arm64/tools/yt-dlp_linux_aarch64', 'dotnet-runtime-arm64/tools/deno']
         required += ['runtimes/linux-arm64/native/' + name for name in rf.CMP_LIBS]
+        required += ['runtimes/linux-arm64/native/libminiaudio.so']
         required += ['frame-libs-arm64/' + name for name in ('libicuuc.so', 'libssl.so.3', 'libcrypto.so.3', 'libpulse.so.0', 'ossl-modules/legacy.so', 'openssl.cnf')]
         for relative in required:
             path = game/relative
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(header)
+            if relative == 'runtimes/linux-arm64/native/libminiaudio.so':
+                patched = rf.MINIAUDIO_PROLOGUE.replace(rf.MINIAUDIO_BRANCH, rf.MINIAUDIO_PATCHED_BRANCH)
+                path.write_bytes(header + patched * 2 + b'sf_allocate_context')
+            else:
+                path.write_bytes(header)
             path.chmod(0o755 if path.name in ('dotnet', 'deno', 'yt-dlp_linux_aarch64') else 0o644)
         self.make_local_config(steam, 17)
         self.make_local_config(steam, 425)
@@ -278,6 +312,7 @@ class InstallerTests(unittest.TestCase):
              patch.object(rf, 'stage_mikk', return_value=None), \
              patch.object(rf, 'stage_video', return_value=game/'dotnet-runtime-arm64/tools'), \
              patch.object(rf, 'stage_compressonator', return_value=game/'runtimes/linux-arm64/native'), \
+             patch.object(rf, 'stage_miniaudio', return_value=game/'runtimes/linux-arm64/native/libminiaudio.so'), \
              patch('sys.stdout', new_callable=io.StringIO):
             rf.install(args, steam, game, app, state)
 
@@ -318,6 +353,30 @@ class InstallerTests(unittest.TestCase):
         with patch.object(sys, 'argv', ['frame-resonite-launch', 'steam-command', '--argument']), patch.object(rf.os, 'execvpe') as execute:
             rf.launch(state)
         self.assertEqual(execute.call_args.args[:2], ('steam-command', ['steam-command', '--argument']))
+
+    def test_upgrade_accepts_game_managed_arm64_video_tools(self):
+        steam, game, app, state, args = self.make_steam_fixture()
+        self.install_fixture(steam, game, app, state, args)
+        for name in ('yt-dlp_linux', 'yt-dlp_linux.backup'):
+            (game/'RuntimeData'/name).write_bytes(b'game managed video')
+        with patch.object(rf, 'game_native_video', return_value=True):
+            self.install_fixture(steam, game, app, state, args)
+        data = json.loads((state/'manifest.json').read_text())
+        paths = {entry['path'] for entry in data['files']}
+        self.assertNotIn(str(game/'RuntimeData/yt-dlp_linux'), paths)
+        self.assertNotIn(str(game/'RuntimeData/yt-dlp_linux.backup'), paths)
+        self.assertEqual((game/'RuntimeData/yt-dlp_linux').read_bytes(), b'game managed video')
+
+    def test_upgrade_keeps_valid_bootstrap_with_local_additions(self):
+        steam, game, app, state, args = self.make_steam_fixture()
+        self.install_fixture(steam, game, app, state, args)
+        script = game/'LinuxBootstrap.sh'
+        script.write_text(script.read_text().replace('bash "$DOTNET_INSTALL_SCRIPT"', '# Local addition\nbash "$DOTNET_INSTALL_SCRIPT"', 1))
+        self.install_fixture(steam, game, app, state, args)
+        self.assertIn('# Local addition', script.read_text())
+        data = json.loads((state/'manifest.json').read_text())
+        entry = next(entry for entry in data['files'] if entry['path'] == str(script))
+        self.assertEqual(entry['after'], rf.snapshot(script))
 
     def test_upgrade_from_previous_installer_replaces_helper_and_restores_originals(self):
         steam, game, app, state, args = self.make_steam_fixture()
