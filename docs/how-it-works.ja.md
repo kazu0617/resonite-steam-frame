@@ -2,7 +2,7 @@
 
 このドキュメントは、`install.sh` / `src/resonite_frame.py` が Steam Frame 上で何をしているかを、コードに基づいて整理したものです。利用方法は [README](../README.md) を参照してください。英語版は [how-it-works.md](how-it-works.md) です。
 
-- 対象バージョン: `VERSION = "0.3.2"`（`src/resonite_frame.py`）
+- 対象バージョン: `VERSION = "0.3.3"`（`src/resonite_frame.py`）
 - 対象アプリ: Steam App ID `2519830`（Resonite）
 
 ## 概要
@@ -121,7 +121,22 @@ Resonite は FBX のインポートに Mikktspace を使います。`stage_mikk(
 
 ビルド後は小さな C++ プログラム（`CMP_PROBE`）をコンパイルして実行し、BC1 / BC3 / BC7 の圧縮と展開が通ること、復元誤差が許容範囲に収まることを確認します。失敗時はビルドログを `~/.local/share/resonite-steam-frame/cache/compressonator-build.log` に保存します。
 
-## 8. 動画 URL の読み込み（yt-dlp + Deno）
+## 8. 音声ドライバー（miniaudio）
+
+Resonite `2026.12.11.348` 以降は、音声デバイスの初期化に SoundFlow の miniaudio バックエンドを使います。ゲーム同梱の `libminiaudio.so` は SoundFlow の `sf_*` シムと miniaudio 0.11.22 をまとめたもので、存在しないデバイス名を問い合わせたときに PulseAudio のコールバックが NULL を参照して落ちる不具合があります（上流の miniaudio では NULL チェックが追加済みです）。
+
+`stage_miniaudio()` はゲーム同梱のライブラリを読み、`get_device_info` の sink / source コールバック先頭にある `endOfList > 0` の分岐を `endOfList != 0` に変更します。
+
+- 対象: `runtimes/linux-arm64/native/libminiaudio.so`
+- 変更: ARM64 の条件分岐 2 命令（B.GT → B.NE）
+- 検証: 変更前後のバイト列が想定どおりであることを確認し、`sf_allocate_context` を含む SoundFlow 版だけを対象にします
+- 動作確認: PulseAudio が使える環境では、存在しないデバイス名を渡してクラッシュしないことを確認します（使えない場合はスキップ）
+
+libpulse は存在しないデバイスに対して `eol = -1` と NULL の情報を返すため、この変更で早期に戻り、デバイス不在として扱われます。SoundFlow の `sf_*` エクスポートはそのまま残るため、ABI は変わりません。
+
+## 9. 動画 URL の読み込み（yt-dlp + Deno）
+
+Resonite `2026.12.11.348` 以降は、ゲームが ARM64 の yt-dlp と Deno を `RuntimeData/` に同梱します。その場合はインストーラーはこれらを上書きせず、ゲーム側の管理に任せます。同梱がない場合に限り、以下を導入します。
 
 `stage_video()` は次の 2 つを取得します。
 
@@ -138,7 +153,7 @@ Resonite が呼ぶ `RuntimeData/yt-dlp_linux` は、インストーラーが管�
 
 これにより、yt-dlp の自己更新が ARM64 管理下のバイナリを壊さないようにしています。
 
-## 9. Steam 設定の書き換え
+## 10. Steam 設定の書き換え
 
 `Settings` クラスが Steam の 2 つの設定を扱います。
 
@@ -168,7 +183,7 @@ Steam クライアントのループバックデバッグポート（`127.0.0.1:
 
 アカウントは `LastOwner`（SteamID64 の下位 32 bit）、`--user-id`、`loginusers.vdf` から特定します。複数候補があって絞れない場合はエラーにします。
 
-## 10. 導入のトランザクションと復元
+## 11. 導入のトランザクションと復元
 
 `Transaction` クラスが導入記録（`~/.local/share/resonite-steam-frame/manifest.json`）とバックアップを管理します。
 
@@ -180,7 +195,7 @@ Steam クライアントのループバックデバッグポート（`127.0.0.1:
 
 VDF は対象キーだけを記録するため、復元時もそのキーだけを戻し、他のアプリや他の設定の変更は保持します。
 
-ゲームの更新で `LinuxBootstrap.sh` が Steam に差し戻された場合、既知の未パッチ構成であれば、その新しいスクリプトを今回バージョンの復元点として扱い、更新を継続できます。
+ゲームの更新で `LinuxBootstrap.sh` が Steam に差し戻された場合、既知の未パッチ構成であれば、その新しいスクリプトを今回バージョンの復元点として扱い、更新を継続できます。すでに正しくパッチ済みで、ローカルな追加行だけがある場合は、その追加を保持したまま導入記録を更新します。ゲームが ARM64 の yt-dlp を同梱するようになった場合は、`RuntimeData/` のファイルを管理対象から外します。
 
 ## 生成・配置されるファイル
 
@@ -191,6 +206,7 @@ VDF は対象キーだけを記録するため、復元時もそのキーだけ�
 | `<game>/dotnet-runtime-arm64/tools/deno` | Deno（ARM64） |
 | `<game>/frame-libs-arm64/` | ICU、OpenSSL 3、PulseAudio、legacy provider、`openssl.cnf` と依存 |
 | `<game>/runtimes/linux-arm64/native/libmikktspace.so` | Mikktspace |
+| `<game>/runtimes/linux-arm64/native/libminiaudio.so` | 音声ドライバー（デバイス不在時のクラッシュ修正版） |
 | `<game>/runtimes/linux-arm64/native/libCMP_Framework.so` | Compressonator |
 | `<game>/runtimes/linux-arm64/native/libCMP_Compressonator.so` | Compressonator |
 | `<game>/Renderite.Host.frame.runtimeconfig.json` | Linux 用に正規化した .NET 設定 |
@@ -215,7 +231,7 @@ VDF は対象キーだけを記録するため、復元時もそのキーだけ�
 - `runtime_configuration`: `Renderite.Host.frame.runtimeconfig.json` が現在のゲーム設定と一致
 - `bootstrap_supported`: `LinuxBootstrap.sh` が想定どおり書き換え済み
 - `support_libraries`: ICU、OpenSSL、PulseAudio、legacy provider、`openssl.cnf` がそろっている
-- `mikktspace_arm64` / `compressonator_arm64`: 各ネイティブライブラリが ARM64
+- `mikktspace_arm64` / `miniaudio_arm64` / `compressonator_arm64`: 各ネイティブライブラリが ARM64
 - `video_launcher` / `video_tools_arm64`: yt-dlp ランチャーと Deno / yt-dlp が ARM64
 - `changed_files`: 導入後に変わったファイルの一覧
 

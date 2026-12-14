@@ -2,7 +2,7 @@
 
 Steam FrameでSteam版Resoniteを動かすための非公式セットアップです。起動、音声入出力、FBXモデルのインポート、動画URLの読み込み、画像変換に必要な設定と実行環境をまとめて導入します。
 
-SteamOS 0.5.8、Resonite `2026.11.11.1148`（Steam build `26599667`）で導入とVR起動を確認しています。
+SteamOS 0.5.11、Resonite `2026.12.11.348`（Steam build `27308866`）で導入とVR起動を確認しています。
 
 ## クイックスタート
 
@@ -37,4 +37,5 @@ bash install-resonite-frame.sh --uninstall  # 導入前に戻す
 - [Microsoft .NET](https://dotnet.microsoft.com/)：Resoniteエンジンの実行環境
 - [mikktspace](https://github.com/Yellow-Dog-Man/Mikktspace.NET)：FBXモデルのインポートに使用
 - [Compressonator](https://github.com/Yellow-Dog-Man/compressonator)：画像の圧縮・変換に使用
+- [miniaudio](https://github.com/mackron/miniaudio)：音声デバイスの初期化（ゲーム同梱版に修正を適用）
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp)と[Deno](https://github.com/denoland/deno)：動画URLの読み込みに使用

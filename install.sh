@@ -32,7 +32,7 @@ import urllib.request
 import zipfile
 from urllib.parse import urlparse
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 APP_ID = "2519830"
 NATIVE_RUNTIME_CONFIG = "Renderite.Host.frame.runtimeconfig.json"
 MIKK_COMMIT = "a25b708d852d88848d4c729677cd8dbad4526523"
@@ -49,6 +49,12 @@ DENO_VERSION = "2.9.8"
 DENO_URL = f"https://github.com/denoland/deno/releases/download/v{DENO_VERSION}/deno-aarch64-unknown-linux-gnu.zip"
 DENO_SHA256 = "d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905"
 DENO_BINARY_SHA256 = "b484f780e5149ca05c673f1f79f7fb466f12a2295933bdad917af4a8a5c020e8"
+MINIAUDIO_VERSION = "0.11.22"
+# The game's SoundFlow shim prefixes the PulseAudio device-info callbacks with
+# this prologue; b.gt skips the NULL pInfo that libpulse passes with eol < 0.
+MINIAUDIO_PROLOGUE = bytes.fromhex("5f000071ac060054fd7bbea920008052fd030091220040f9f35301a9f30301aa600c00b9")
+MINIAUDIO_BRANCH = bytes.fromhex("ac060054")
+MINIAUDIO_PATCHED_BRANCH = bytes.fromhex("a1060054")
 OPENSSL_CONF = """openssl_conf = openssl_init
 [openssl_init]
 providers = provider_sect
@@ -1056,6 +1062,93 @@ def stage_compressonator(stage, cache):
     return build/"lib"
 
 
+MINIAUDIO_PROBE = r'''
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int ma_result;
+typedef union { char pulse[256]; } ma_probe_device_id;
+
+int main(int argc, char** argv) {
+    void* library = dlopen(argv[1], RTLD_NOW);
+    if (library == NULL) return 1;
+    ma_result (*init)(const int*, unsigned int, const void*, void*) =
+        (ma_result (*)(const int*, unsigned int, const void*, void*))dlsym(library, "ma_context_init");
+    ma_result (*device_info)(void*, int, const void*, void*) =
+        (ma_result (*)(void*, int, const void*, void*))dlsym(library, "ma_context_get_device_info");
+    if (init == NULL || device_info == NULL) return 2;
+    static unsigned char context[262144];
+    static unsigned char device[8192];
+    int backends[1] = {7}; /* ma_backend_pulseaudio */
+    if (init(backends, 1, NULL, context) != 0) return 0; /* No PulseAudio: nothing to exercise. */
+    ma_probe_device_id id;
+    memset(&id, 0, sizeof(id));
+    strcpy(id.pulse, "resonite-frame-missing-device");
+    device_info(context, 1, &id, device);
+    return 0;
+}
+'''
+
+
+def miniaudio_state(data):
+    if b"sf_allocate_context" not in data:
+        return None
+    unpatched = data.count(MINIAUDIO_PROLOGUE)
+    patched = data.count(MINIAUDIO_PROLOGUE.replace(MINIAUDIO_BRANCH, MINIAUDIO_PATCHED_BRANCH))
+    if unpatched == 2 and patched == 0:
+        return "unpatched"
+    if patched == 2 and unpatched == 0:
+        return "patched"
+    return None
+
+
+def patch_miniaudio(data):
+    state = miniaudio_state(data)
+    if state == "patched":
+        return data
+    if state != "unpatched":
+        raise SetupError(tr('miniaudio_patch_unsupported'))
+    patched = data.replace(MINIAUDIO_PROLOGUE, MINIAUDIO_PROLOGUE.replace(MINIAUDIO_BRANCH, MINIAUDIO_PATCHED_BRANCH))
+    if miniaudio_state(patched) != "patched":
+        raise SetupError(tr('miniaudio_patch_unsupported'))
+    return patched
+
+
+def stage_miniaudio(game, stage, support):
+    source = game/"runtimes/linux-arm64/native/libminiaudio.so"
+    if not source.is_file():
+        raise SetupError(tr('miniaudio_missing'))
+    print(tr('miniaudio_preparing'), flush=True)
+    library = stage/"libminiaudio.so"
+    atomic(library, patch_miniaudio(source.read_bytes()), source.stat().st_mode & 0o777)
+    if not elf_arm64(library) or miniaudio_state(library.read_bytes()) != "patched":
+        raise SetupError(tr('miniaudio_arch_invalid'))
+    probe = stage/"probe.c"
+    probe.write_text(MINIAUDIO_PROBE)
+    subprocess.run(["cc", "-O2", str(probe), "-o", str(stage/"probe"), "-ldl"], check=True)
+    try:
+        subprocess.run([str(stage/"probe"), str(library)],
+            env=dict(os.environ, LD_LIBRARY_PATH=str(support)), timeout=60, check=True)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise SetupError(tr('miniaudio_probe_failed'))
+    return library
+
+
+def game_native_video(game):
+    launcher = game/"RuntimeData/yt-dlp_linux"
+    backup = game/"RuntimeData/yt-dlp_linux.backup"
+    if not launcher.is_file() or not elf_arm64(launcher):
+        return False
+    if backup.exists() and not (backup.is_file() and elf_arm64(backup)):
+        return False
+    try:
+        subprocess.run([str(launcher), "--version"], capture_output=True, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def stage_video(stage, cache):
     binary = cache/f"yt-dlp-{YTDLP_VERSION}-linux-aarch64"
     download(YTDLP_URL, binary, YTDLP_SHA256)
@@ -1113,15 +1206,18 @@ def launch(state_root):
 def check_report(game, app, state_root, steam=None):
     requirement = runtime_requirement(game)
     runtime_version = local_runtime(game, requirement)
+    native_video = game_native_video(game)
+    miniaudio = game/"runtimes/linux-arm64/native/libminiaudio.so"
     result = {"game": str(game), "build": app.get("buildid"),
               "game_running": game_running(game), "installer_manifest": (state_root/"manifest.json").is_file(),
               "runtime_arm64": (game/"dotnet-runtime-arm64/dotnet").is_file() and elf_arm64(game/"dotnet-runtime-arm64/dotnet"),
               "runtime_required": requirement["version"], "runtime_version": runtime_version,
               "runtime_version_available": runtime_version is not None,
               "support_libraries": {name: (game/"frame-libs-arm64"/name).is_file() for name in ["libicuuc.so", "libssl.so.3", "libcrypto.so.3", "libpulse.so.0", "ossl-modules/legacy.so", "openssl.cnf"]},
-              "mikktspace_arm64": (game/"runtimes/linux-arm64/native/libmikktspace.so").is_file() and elf_arm64(game/"runtimes/linux-arm64/native/libmikktspace.so")}
-    result["video_tools_arm64"] = {name: (game/"dotnet-runtime-arm64/tools"/name).is_file() and elf_arm64(game/"dotnet-runtime-arm64/tools"/name) for name in ("yt-dlp_linux_aarch64", "deno")}
-    result["video_launcher"] = (game/"RuntimeData/yt-dlp_linux").is_file() and (game/"RuntimeData/yt-dlp_linux").read_bytes() in [video_launcher(path.stem).encode() for path in LOCALES.glob("*.json")]
+              "mikktspace_arm64": (game/"runtimes/linux-arm64/native/libmikktspace.so").is_file() and elf_arm64(game/"runtimes/linux-arm64/native/libmikktspace.so"),
+              "miniaudio_arm64": miniaudio.is_file() and elf_arm64(miniaudio) and miniaudio_state(miniaudio.read_bytes()) == "patched"}
+    result["video_tools_arm64"] = {name: native_video or ((game/"dotnet-runtime-arm64/tools"/name).is_file() and elf_arm64(game/"dotnet-runtime-arm64/tools"/name)) for name in ("yt-dlp_linux_aarch64", "deno")}
+    result["video_launcher"] = native_video or ((game/"RuntimeData/yt-dlp_linux").is_file() and (game/"RuntimeData/yt-dlp_linux").read_bytes() in [video_launcher(path.stem).encode() for path in LOCALES.glob("*.json")])
     result["compressonator_arm64"] = {name: (game/"runtimes/linux-arm64/native"/name).is_file() and elf_arm64(game/"runtimes/linux-arm64/native"/name) for name in CMP_LIBS}
     result.update(installation_complete=False, managed_files=False, steam_settings_match=False, changed_files=[])
     result["runtime_configuration"] = (game/NATIVE_RUNTIME_CONFIG).is_file() and (game/NATIVE_RUNTIME_CONFIG).read_bytes() == linux_runtime_config(game)
@@ -1156,7 +1252,7 @@ def check_report(game, app, state_root, steam=None):
         result["bootstrap_supported"] = patched == text and runtime_matches(version, requirement) and local_runtime(game, {"version": version, "exact": True}) is not None
     except SetupError:
         result["bootstrap_supported"] = False
-    ready = result["installation_complete"] and result["managed_files"] and result["steam_settings_match"] and result["runtime_arm64"] and result["runtime_version_available"] and result["runtime_configuration"] and all(result["support_libraries"].values()) and result["mikktspace_arm64"] and result["bootstrap_supported"] and result["video_launcher"] and all(result["video_tools_arm64"].values()) and all(result["compressonator_arm64"].values())
+    ready = result["installation_complete"] and result["managed_files"] and result["steam_settings_match"] and result["runtime_arm64"] and result["runtime_version_available"] and result["runtime_configuration"] and all(result["support_libraries"].values()) and result["mikktspace_arm64"] and result["miniaudio_arm64"] and result["bootstrap_supported"] and result["video_launcher"] and all(result["video_tools_arm64"].values()) and all(result["compressonator_arm64"].values())
     return result, 0 if ready else 1
 
 
@@ -1208,7 +1304,7 @@ def install(args, steam, game, app, state_root):
     requirement = runtime_requirement(game)
     runtime_config_before = (game/"Renderite.Host.runtimeconfig.json").read_bytes()
     native_config = linux_runtime_config(game)
-    for command in ("c++", "ldd", "cmake", "make"):
+    for command in ("cc", "c++", "ldd", "cmake", "make"):
         if not shutil.which(command):
             raise SetupError(tr('command_missing', command=command))
     if not any(all((root/"steamapps/common/Proton - Experimental"/name).is_file() for name in ("proton", "toolmanifest.vdf")) for root in libraries(steam)):
@@ -1224,25 +1320,57 @@ def install(args, steam, game, app, state_root):
     settings = Settings(steam, app, user_id)
     helper = (Path(args.bin_dir).expanduser().absolute() if args.bin_dir else Path.home()/".local/bin")/"frame-resonite-launch"
     wanted = {"launch": launch_options(settings.before["launch"], helper), "compat": "proton_experimental"}
+    native_video = game_native_video(game)
+    video_paths = {str(game/"RuntimeData/yt-dlp_linux"), str(game/"RuntimeData/yt-dlp_linux.backup")}
+    miniaudio_path = str(game/"runtimes/linux-arm64/native/libminiaudio.so")
     previous = None
+    valid_bootstrap = False
     if data:
         if data["status"] == "installed" and data["game"] == str(game):
             changed = [e for e in data["files"] if entry_value(e) != e["after"]]
-            # Steam may replace the bootstrap during a game update. A recognized
-            # unpatched script becomes the restore point for this game version.
+            changed_paths = {e["path"] for e in changed if e.get("type") != "vdf"}
+            # Steam may replace game files during an update. A recognized unpatched
+            # bootstrap and the game's own ARM64 video tools become the restore point.
             replaced_bootstrap = (
-                bool(changed)
-                and all(e["path"] == str(script) and e.get("type") != "vdf" for e in changed)
+                str(script) in changed_paths
                 and original.decode().count('DOTNET_ROOT="$PWD/dotnet-runtime"') == 1
                 and 'frame-libs-arm64' not in original.decode()
             )
-            if (not changed or replaced_bootstrap) and settings.read() == data["settings_after"]:
+            # A locally extended but still valid script keeps its additions.
+            bootstrap_version = data.get("dotnet_version") or requirement["version"]
+            valid_bootstrap = (
+                str(script) in changed_paths
+                and (data.get("dotnet_version") is None or runtime_matches(data["dotnet_version"], requirement))
+                and patch_bootstrap(original.decode(), bootstrap_version) == original.decode()
+            )
+            changed_video = changed_paths & video_paths
+            changed_miniaudio = miniaudio_path in changed_paths
+            miniaudio_file = game/"runtimes/linux-arm64/native/libminiaudio.so"
+            supported_miniaudio = (
+                changed_miniaudio
+                and miniaudio_file.is_file()
+                and miniaudio_state(miniaudio_file.read_bytes()) is not None
+            )
+            acceptable = (
+                not changed_paths
+                or (
+                    not (changed_paths - video_paths - {str(script), miniaudio_path})
+                    and (str(script) not in changed_paths or replaced_bootstrap or valid_bootstrap)
+                    and (not changed_video or native_video)
+                    and (not changed_miniaudio or supported_miniaudio)
+                )
+            )
+            if acceptable and settings.read() == data["settings_after"]:
                 current = (
-                    not replaced_bootstrap and data["version"] == VERSION
-                    and runtime_matches(data["dotnet_version"], requirement)
+                    not changed_video and not changed_miniaudio and str(script) not in changed_paths
+                    and data.get("version") == VERSION
+                    and data.get("miniaudio_version") == MINIAUDIO_VERSION
+                    and data.get("dotnet_version") and runtime_matches(data["dotnet_version"], requirement)
                     and local_runtime(game, requirement)
                     and (game/NATIVE_RUNTIME_CONFIG).is_file()
                     and (game/NATIVE_RUNTIME_CONFIG).read_bytes() == native_config
+                    and miniaudio_file.is_file() and elf_arm64(miniaudio_file)
+                    and miniaudio_state(miniaudio_file.read_bytes()) == "patched"
                     and patch_bootstrap(original.decode(), data["dotnet_version"]).encode() == original
                 )
                 if current:
@@ -1253,6 +1381,14 @@ def install(args, steam, game, app, state_root):
                 previous = data
                 if replaced_bootstrap:
                     previous["files"] = [e for e in previous["files"] if e["path"] != str(script)]
+                if valid_bootstrap:
+                    entry = next(e for e in previous["files"] if e["path"] == str(script))
+                    entry["after"] = snapshot(script)
+                    entry["applied"] = True
+                if changed_video and native_video:
+                    previous["files"] = [e for e in previous["files"] if e["path"] not in video_paths]
+                if changed_miniaudio and supported_miniaudio:
+                    previous["files"] = [e for e in previous["files"] if e["path"] != miniaudio_path]
             else:
                 raise SetupError(tr('managed_files_changed'))
         if not previous and data["status"] != "uninstalled":
@@ -1269,16 +1405,17 @@ def install(args, steam, game, app, state_root):
         support.mkdir()
         stage_host_libraries(support)
         runtime, runtime_version = stage_runtime(game, stage/"runtime", cache, requirement)
-        patched = patch_bootstrap(original.decode(), runtime_version).encode()
+        patched = original if valid_bootstrap else patch_bootstrap(original.decode(), runtime_version).encode()
         mikk = stage_mikk(game, stage/"mikk", cache)
-        video = stage_video(stage/"video", cache)
+        video = None if native_video else stage_video(stage/"video", cache)
         compressor = stage_compressonator(stage/"compressonator", cache)
+        miniaudio = stage_miniaudio(game, stage/"miniaudio", support)
         _, latest_app = find_game(steam, str(game))
         if game_running(game) or script.read_bytes() != original or (game/"Renderite.Host.runtimeconfig.json").read_bytes() != runtime_config_before or settings.read() != settings.before or latest_app.get("buildid") != app.get("buildid") or latest_app.get("StateFlags") != "4":
             raise SetupError(tr('install_staging_race'))
         tx = Transaction(state_root, {"game": str(game), "steam": str(steam), "build": app.get("buildid"), "app": {"LastOwner": app.get("LastOwner", "0")}, "user_id": settings.user_id,
                   "settings_mode": settings.mode, "settings_before": previous["settings_before"] if previous else settings.before, "settings_after": wanted, "required": [], "source_commit": MIKK_COMMIT, "source_sha256": MIKK_SHA256, "dotnet_version": runtime_version, "dotnet_required": requirement["version"],
-                  "compressonator_commit": CMP_COMMIT, "yt_dlp_version": YTDLP_VERSION, "deno_version": DENO_VERSION}, previous=previous)
+                  "compressonator_commit": CMP_COMMIT, "yt_dlp_version": YTDLP_VERSION, "deno_version": DENO_VERSION, "miniaudio_version": MINIAUDIO_VERSION}, previous=previous)
         try:
             for source in sorted(support.rglob("*")):
                 if source.is_file():
@@ -1291,18 +1428,20 @@ def install(args, steam, game, app, state_root):
                         tx.put(game/"dotnet-runtime-arm64"/source.relative_to(runtime), source.read_bytes(), source.stat().st_mode & 0o777)
             if mikk:
                 tx.put(game/"runtimes/linux-arm64/native/libmikktspace.so", mikk.read_bytes())
-            for name in ("yt-dlp_linux_aarch64", "deno"):
-                relative = Path("dotnet-runtime-arm64/tools")/name
-                tx.put(game/relative, (video/name).read_bytes(), 0o755)
-                tx.data["required"].append(str(relative))
-            for name in ("yt-dlp_linux", "yt-dlp_linux.backup"):
-                tx.put(game/"RuntimeData"/name, video_launcher().encode(), 0o755)
-                tx.data["required"].append("RuntimeData/" + name)
+            if video is not None:
+                for name in ("yt-dlp_linux_aarch64", "deno"):
+                    relative = Path("dotnet-runtime-arm64/tools")/name
+                    tx.put(game/relative, (video/name).read_bytes(), 0o755)
+                    tx.data["required"].append(str(relative))
+                for name in ("yt-dlp_linux", "yt-dlp_linux.backup"):
+                    tx.put(game/"RuntimeData"/name, video_launcher().encode(), 0o755)
+                    tx.data["required"].append("RuntimeData/" + name)
             for name in CMP_LIBS:
                 relative = Path("runtimes/linux-arm64/native")/name
                 tx.put(game/relative, (compressor/name).read_bytes())
                 tx.data["required"].append(str(relative))
-            tx.data["required"] += ["dotnet-runtime-arm64/dotnet", "runtimes/linux-arm64/native/libmikktspace.so"]
+            tx.put(game/"runtimes/linux-arm64/native/libminiaudio.so", miniaudio.read_bytes(), miniaudio.stat().st_mode & 0o777)
+            tx.data["required"] += ["dotnet-runtime-arm64/dotnet", "runtimes/linux-arm64/native/libmikktspace.so", "runtimes/linux-arm64/native/libminiaudio.so"]
             tx.put(game/NATIVE_RUNTIME_CONFIG, native_config)
             tx.data["required"].append(NATIVE_RUNTIME_CONFIG)
             tx.put(script, patched, script.stat().st_mode & 0o777)
@@ -1351,7 +1490,7 @@ def show_check(result, code):
         return tr("check_ok") if value else tr("check_missing")
     lines = [tr("check_ready") if code == 0 else tr("check_incomplete"), "",
         tr("check_runtime", required=result["runtime_required"], installed=result["runtime_version"] or tr("check_none"))]
-    for key in ("installation_complete", "managed_files", "steam_settings_match", "runtime_arm64", "runtime_configuration", "bootstrap_supported", "mikktspace_arm64", "video_launcher"):
+    for key in ("installation_complete", "managed_files", "steam_settings_match", "runtime_arm64", "runtime_configuration", "bootstrap_supported", "mikktspace_arm64", "miniaudio_arm64", "video_launcher"):
         lines.append(tr("check_item", name=tr("check_" + key), status=status(result[key])))
     for key in ("support_libraries", "video_tools_arm64", "compressonator_arm64"):
         lines.append(tr("check_item", name=tr("check_" + key), status=status(all(result[key].values()))))
@@ -1481,6 +1620,11 @@ cat >"$resonite_frame_tmp/locales/en.json" <<'RESONITE_FRAME_LOCALE_EN_EOF'
   "cmp_preparing": "Preparing image conversion. This takes a few minutes.",
   "cmp_build_failed": "Could not build the image conversion libraries. Include this log in a bug report: {log}",
   "cmp_arch_invalid": "The built image conversion library is not an ARM64 build for Frame. Include this error in a bug report.",
+  "miniaudio_patch_unsupported": "The bundled audio driver is not a supported version. Download the latest installer.",
+  "miniaudio_preparing": "Preparing the audio driver.",
+  "miniaudio_missing": "The game's audio driver was not found. Reinstall Resonite from Steam, then retry.",
+  "miniaudio_arch_invalid": "The prepared audio driver is not an ARM64 build for Frame. Include this error in a bug report.",
+  "miniaudio_probe_failed": "The audio driver is not working correctly. Include this error in a bug report.",
   "deno_archive_invalid": "This Deno archive structure is unsupported. Download the latest installer.",
   "deno_hash_mismatch": "The extracted Deno binary did not match the expected contents. Include this error in a bug report.",
   "video_arch_invalid": "A video tool is not an ARM64 build for Frame. Include this name in a bug report: {name}",
@@ -1545,6 +1689,7 @@ cat >"$resonite_frame_tmp/locales/en.json" <<'RESONITE_FRAME_LOCALE_EN_EOF'
   "check_runtime_configuration": ".NET startup configuration",
   "check_bootstrap_supported": "Startup script",
   "check_mikktspace_arm64": "Model import",
+  "check_miniaudio_arm64": "Audio driver",
   "check_video_launcher": "Video tool launcher",
   "check_support_libraries": "Audio and support libraries",
   "check_video_tools_arm64": "Video URL tools",
@@ -1627,6 +1772,11 @@ cat >"$resonite_frame_tmp/locales/ja.json" <<'RESONITE_FRAME_LOCALE_JA_EOF'
   "cmp_preparing": "画像変換の準備をしています。数分かかります。",
   "cmp_build_failed": "画像変換に必要なファイルを作成できませんでした。次のログを添えて不具合を報告してください: {log}",
   "cmp_arch_invalid": "作成した画像変換ライブラリがFrame用のARM64版ではありません。このエラーを添えて不具合を報告してください。",
+  "miniaudio_patch_unsupported": "同梱の音声ドライバーは対応していない版です。最新版のインストーラーを取得してください。",
+  "miniaudio_preparing": "音声ドライバーを準備しています。",
+  "miniaudio_missing": "ゲームの音声ドライバーが見つかりません。SteamでResoniteを再インストールしてから再実行してください。",
+  "miniaudio_arch_invalid": "準備した音声ドライバーがFrame用のARM64版ではありません。このエラーを添えて不具合を報告してください。",
+  "miniaudio_probe_failed": "音声ドライバーが正常に動きません。このエラーを添えて不具合を報告してください。",
   "deno_archive_invalid": "取得したDenoのアーカイブ構成に対応できません。最新版のインストーラーを取得してください。",
   "deno_hash_mismatch": "展開したDenoが想定した内容と一致しません。このエラーを添えて不具合を報告してください。",
   "video_arch_invalid": "動画ツールがFrame用のARM64版ではありません。次の名前を添えて不具合を報告してください: {name}",
@@ -1691,6 +1841,7 @@ cat >"$resonite_frame_tmp/locales/ja.json" <<'RESONITE_FRAME_LOCALE_JA_EOF'
   "check_runtime_configuration": ".NETの起動設定",
   "check_bootstrap_supported": "起動スクリプト",
   "check_mikktspace_arm64": "モデルのインポート",
+  "check_miniaudio_arm64": "音声ドライバー",
   "check_video_launcher": "動画ツールの起動設定",
   "check_support_libraries": "音声などの補助ライブラリ",
   "check_video_tools_arm64": "動画URLの読み込み",
